@@ -6,6 +6,7 @@ import json
 import math
 import os
 import sys
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -102,7 +103,7 @@ def strip_fasta_one(raw: str) -> str:
         buf: list[str] = []
         seen_header = False
         for line in text.splitlines():
-            if line.startswith(">"):
+            if line.lstrip().startswith(">"):
                 if seen_header:
                     break
                 seen_header = True
@@ -152,6 +153,20 @@ def one_hot(seq: str) -> np.ndarray:
         if i is not None:
             x[i, j] = 1.0
     return x
+
+
+def aac_preview_from_features(seq: str, x_row: np.ndarray) -> dict:
+    """Build features_preview directly from a 425-D featurize_many row (avoids recomputing)."""
+    freqs = {a: round(float(x_row[i]), 4) for i, a in enumerate(AA20) if x_row[i] > 0.0}
+    top = sorted(freqs.items(), key=lambda kv: (-kv[1], kv[0]))[:8]
+    return {
+        "length": len(seq),
+        "net_charge_pH7": round(float(x_row[421]), 4),
+        "GRAVY": round(float(x_row[422]), 4),
+        "hydrophobic_moment": round(float(x_row[423]), 4),
+        "aromatic_fraction": round(float(x_row[424]), 4),
+        "aac_nonzero": dict(top),
+    }
 
 
 def aac_preview(seq: str) -> dict:
@@ -284,6 +299,8 @@ class TrainIndex:
 
         def consider(ell: int) -> None:
             nonlocal best_id, best_tid, best_lab, best_tlen
+            if ell <= 0 or (min(L, ell) / float(max(L, ell, 1))) <= best_id:
+                return
             bucket = self.buckets.get(ell)
             if bucket is None or bucket.arr.size == 0:
                 return
@@ -334,7 +351,7 @@ class TrainIndex:
 
 
 class Artifacts:
-    def __init__(self) -> None:
+    def __init__(self, *, load_cnn: bool = True) -> None:
         platt_path = ROOT / "models" / "calibration" / "homology_rf_platt.json"
         t_path = ROOT / "models" / "calibration" / "homology_cnn_temperature.json"
         platt = json.loads(platt_path.read_text(encoding="utf-8"))
@@ -346,11 +363,27 @@ class Artifacts:
         # Avoid joblib/loky thread-pool dispatch overhead on small/medium matrices
         # and prevent thread oversubscription under concurrent API requests.
         self.rf.n_jobs = int(os.environ.get("AMPSCAN_RF_JOBS", "1"))
+        self.rf_path = "models/baseline/homology_rf.joblib"
+        self.cnn_path = "models/cnn1d/homology_cnn1d.pt"
+        self.device = "cpu"
+        self.cnn: CNNOneHot | None = None
+        self._ig = None
+        self._ig_lock = threading.Lock()
+        if load_cnn:
+            self.ensure_cnn()
+
+    def ensure_cnn(self) -> None:
+        if self.cnn is not None:
+            return
         req_dev = os.environ.get("AMPSCAN_DEVICE", "auto").strip().lower()
         if req_dev == "auto":
             self.device = "cuda" if torch.cuda.is_available() else "cpu"
         else:
             self.device = req_dev
+        if self.device == "cpu":
+            torch_threads = int(os.environ.get("AMPSCAN_TORCH_THREADS", "2"))
+            if torch.get_num_threads() > torch_threads:
+                torch.set_num_threads(torch_threads)
         ckpt = torch.load(
             ROOT / "models" / "cnn1d" / "homology_cnn1d.pt",
             map_location="cpu",
@@ -361,11 +394,9 @@ class Artifacts:
         inner.eval()
         for p in inner.parameters():
             p.requires_grad = False
-        self.cnn = CNNOneHot(inner).to(self.device)
-        self.cnn.eval()
-        self._ig = None
-        self.rf_path = "models/baseline/homology_rf.joblib"
-        self.cnn_path = "models/cnn1d/homology_cnn1d.pt"
+        cnn = CNNOneHot(inner).to(self.device)
+        cnn.eval()
+        self.cnn = cnn
 
     def rf_calibrated(self, seq: str) -> tuple[float, float]:
         x = featurize_one(seq).reshape(1, -1)
@@ -373,15 +404,17 @@ class Artifacts:
         p_cal = float(sigmoid(self.platt_a * p_raw + self.platt_b))
         return p_raw, p_cal
 
-    def rf_calibrated_many(self, seqs: list[str]) -> np.ndarray:
+    def rf_calibrated_many(self, seqs: list[str], *, features: np.ndarray | None = None) -> np.ndarray:
         if not seqs:
             return np.zeros((0,), dtype=np.float64)
-        X = featurize_many(seqs)
+        X = features if features is not None else featurize_many(seqs)
         p_raw = self.rf.predict_proba(X)[:, 1]
         return sigmoid_np(self.platt_a * p_raw + self.platt_b)
 
     @torch.no_grad()
     def cnn_calibrated(self, seq: str) -> tuple[float, float]:
+        self.ensure_cnn()
+        assert self.cnn is not None
         x = torch.from_numpy(one_hot(seq)).unsqueeze(0).to(self.device)
         logit = float(self.cnn(x).cpu())
         return logit, float(sigmoid(logit / self.t_cnn))
@@ -390,6 +423,8 @@ class Artifacts:
     def cnn_calibrated_many(self, seqs: list[str], batch: int = CNN_BATCH) -> np.ndarray:
         if not seqs:
             return np.zeros((0,), dtype=np.float64)
+        self.ensure_cnn()
+        assert self.cnn is not None
         out = np.empty(len(seqs), dtype=np.float64)
         self.cnn.eval()
         for i in range(0, len(seqs), batch):
@@ -400,10 +435,14 @@ class Artifacts:
         return out
 
     def ig_vector(self, seq: str) -> np.ndarray:
+        self.ensure_cnn()
+        assert self.cnn is not None
         if self._ig is None:
-            from captum.attr import IntegratedGradients
+            with self._ig_lock:
+                if self._ig is None:
+                    from captum.attr import IntegratedGradients
 
-            self._ig = IntegratedGradients(self.cnn)
+                    self._ig = IntegratedGradients(self.cnn)
 
         x = torch.from_numpy(one_hot(seq)).unsqueeze(0).to(self.device)
         x.requires_grad_(True)
@@ -411,7 +450,15 @@ class Artifacts:
         return attr.squeeze(0).sum(dim=0).detach().cpu().numpy()[: len(seq)]
 
 
-def predict_result(seq: str, p_rf: float, p_cnn: float, t_cnn: float, nearest: dict) -> dict:
+def predict_result(
+    seq: str,
+    p_rf: float,
+    p_cnn: float,
+    t_cnn: float,
+    nearest: dict,
+    *,
+    features_preview: dict | None = None,
+) -> dict:
     return {
         "sequence": seq,
         "length": len(seq),
@@ -430,7 +477,7 @@ def predict_result(seq: str, p_rf: float, p_cnn: float, t_cnn: float, nearest: d
             "temperature": t_cnn,
             "calibrated": True,
         },
-        "features_preview": aac_preview(seq),
+        "features_preview": features_preview if features_preview is not None else aac_preview(seq),
         "nearest_train": nearest,
     }
 
@@ -494,17 +541,26 @@ def scan_protein(seq: str, window: int, step: int, art: Artifacts) -> dict:
 
 _ART: Artifacts | None = None
 _TRAIN: TrainIndex | None = None
+_ART_LOCK = threading.Lock()
+_TRAIN_LOCK = threading.Lock()
 
 
-def get_artifacts() -> Artifacts:
+def get_artifacts(*, load_cnn: bool = True) -> Artifacts:
     global _ART
     if _ART is None:
-        _ART = Artifacts()
+        with _ART_LOCK:
+            if _ART is None:
+                _ART = Artifacts(load_cnn=load_cnn)
+    if load_cnn and _ART.cnn is None:
+        with _ART_LOCK:
+            _ART.ensure_cnn()
     return _ART
 
 
 def get_train_index() -> TrainIndex:
     global _TRAIN
     if _TRAIN is None:
-        _TRAIN = TrainIndex()
+        with _TRAIN_LOCK:
+            if _TRAIN is None:
+                _TRAIN = TrainIndex()
     return _TRAIN

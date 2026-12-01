@@ -17,6 +17,7 @@ from locked_metrics import (
     RANDOM_TEST,
     SOURCES,
 )
+from features import featurize_many  # noqa: E402
 from scoring import (
     BATCH_CAP,
     CANONICAL,
@@ -26,6 +27,7 @@ from scoring import (
     SCAN_MAX_WINDOWS,
     SCAN_NOTE,
     VERSION,
+    aac_preview_from_features,
     get_artifacts,
     get_train_index,
     invalid_result,
@@ -33,8 +35,7 @@ from scoring import (
     predict_result,
     preprocess,
     scan_protein,
-    sliding_windows,
-    strip_fasta,
+    strip_fasta_one,
 )
 
 
@@ -73,7 +74,7 @@ app.add_middleware(
 
 
 class SequenceIn(BaseModel):
-    sequence: str = Field(..., description="Raw letters or a small FASTA record")
+    sequence: str = Field(..., max_length=20_000, description="Raw letters or a small FASTA record")
 
     model_config = {
         "json_schema_extra": {"examples": [{"sequence": "GIGKFLHSAKKFGKAFVGEIMNS"}]}
@@ -81,8 +82,8 @@ class SequenceIn(BaseModel):
 
 
 class BatchItemIn(BaseModel):
-    id: str | None = Field(None, description="Caller id; auto-assigned if omitted")
-    sequence: str
+    id: str | None = Field(None, max_length=128, description="Caller id; auto-assigned if omitted")
+    sequence: str = Field(..., max_length=5_000)
 
 
 class BatchIn(BaseModel):
@@ -108,7 +109,7 @@ class BatchIn(BaseModel):
 
 
 class ScanIn(BaseModel):
-    sequence: str = Field(..., description="Protein or long peptide; first FASTA record only")
+    sequence: str = Field(..., max_length=50_000, description="Protein or long peptide; first FASTA record only")
     window: int = Field(25, ge=5, le=100, description="Window length (RF input range 5–100)")
     step: int = Field(1, ge=1, le=100, description="Slide step in residues")
 
@@ -120,17 +121,27 @@ class ScanIn(BaseModel):
 
 
 def strip_display(raw: str) -> str:
-    return strip_fasta(raw).upper().translate(MAP)
+    return strip_fasta_one(raw).upper().translate(MAP)
 
 
 def _score_valid_many(seqs: list[str]) -> list[dict]:
     art = get_artifacts()
     index = get_train_index()
-    p_rf = art.rf_calibrated_many(seqs)
+    X = featurize_many(seqs)
+    p_rf = art.rf_calibrated_many(seqs, features=X)
     p_cnn = art.cnn_calibrated_many(seqs)
     out = []
-    for s, a, b in zip(seqs, p_rf, p_cnn):
-        out.append(predict_result(s, float(a), float(b), art.t_cnn, index.nearest(s)))
+    for i, (s, a, b) in enumerate(zip(seqs, p_rf, p_cnn)):
+        out.append(
+            predict_result(
+                s,
+                float(a),
+                float(b),
+                art.t_cnn,
+                index.nearest(s),
+                features_preview=aac_preview_from_features(s, X[i]),
+            )
+        )
     return out
 
 
@@ -252,7 +263,7 @@ def scan(body: ScanIn):
         extra.append(f"length {len(s)} exceeds scan cap {SCAN_MAX_LEN} residues")
     if len(s) < body.window:
         extra.append(f"length {len(s)} is shorter than window {body.window}")
-    n_win = 0 if len(s) < body.window else len(sliding_windows(s, body.window, body.step))
+    n_win = 0 if len(s) < body.window else (len(s) - body.window) // body.step + 1
     if n_win > SCAN_MAX_WINDOWS:
         extra.append(
             f"this protein/window/step would produce {n_win} windows "
@@ -292,6 +303,8 @@ def explain(body: SequenceIn):
     art = get_artifacts()
     ig = art.ig_vector(seq)
     canon = CANONICAL.get(seq)
+    train_hit = get_train_index().exact.get(seq)
+    matched_id = canon[1] if canon else (train_hit[0] if train_hit else None)
     return {
         "method": "integrated_gradients_cnn",
         "valid": True,
@@ -300,8 +313,8 @@ def explain(body: SequenceIn):
             {"pos": i + 1, "aa": aa, "ig": round(float(ig[i]), 6)}
             for i, aa in enumerate(seq)
         ],
-        "train_set_warning": bool(canon),
-        "matched_train_id": canon[1] if canon else None,
+        "train_set_warning": bool(canon or train_hit),
+        "matched_train_id": matched_id,
         "canonical_name": canon[0] if canon else None,
         "note": (
             "Explanations are model-dependent; canonical demos may be training sequences. "

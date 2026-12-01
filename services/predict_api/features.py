@@ -200,3 +200,36 @@ class CNN1D(nn.Module):
         h = self.conv(x)
         h = h.amax(dim=-1)
         return self.head(h).squeeze(-1)
+
+
+class CNN1DMasked(nn.Module):
+    """v2 1D-CNN: masks pad positions (idx < 0) before global max-pooling."""
+
+    def __init__(self, dropout: float = 0.2):
+        super().__init__()
+        self.conv = nn.Sequential(
+            nn.Conv1d(N_CHANNELS, 64, kernel_size=5, padding=2),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Conv1d(64, 128, kernel_size=5, padding=2),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Conv1d(128, 128, kernel_size=3, padding=1),
+            nn.ReLU(),
+        )
+        self.head = nn.Sequential(
+            nn.Dropout(dropout),
+            nn.Linear(128, 64),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(64, 1),
+        )
+
+    def forward(self, idx):
+        x = one_hot_idx_batch(idx)
+        h = self.conv(x)
+        valid_mask = (idx >= 0).unsqueeze(1)
+        has_valid = valid_mask.any(dim=-1, keepdim=True)
+        h_masked = h.masked_fill(~valid_mask, -1e9)
+        pooled = torch.where(has_valid, h_masked.amax(dim=-1, keepdim=True), torch.zeros_like(h[:, :, :1])).squeeze(-1)
+        return self.head(pooled).squeeze(-1)

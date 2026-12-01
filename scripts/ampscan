@@ -1,0 +1,346 @@
+#!/usr/bin/env python3
+"""AMPscan command-line client. Frozen homology RF + Platt. No training.
+
+Subcommands (samtools-style), not a 500-aa peptide classifier:
+
+  ampscan predict peptides.fasta
+  ampscan predict -s GIGKFLHSAKKFGKAFVGEIMNS
+  ampscan scan protein.fasta --window 25 --step 1
+  ampscan version
+  ampscan metrics
+
+Peptides for `predict` are length 5–100 (training range).
+`scan` slides that window on longer chains. Not a protein-level AMP call.
+Headline remains homology-test RF ROC-AUC 0.9515.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "services" / "predict_api"))
+
+try:
+    from scoring import (  # noqa: E402
+        MAP,
+        SCAN_NOTE,
+        VERSION,
+        get_artifacts,
+        get_train_index,
+        normalize_aa,
+        preprocess,
+        scan_protein,
+        strip_fasta,
+    )
+except ModuleNotFoundError as exc:
+    py = sys.executable
+    sys.stderr.write(
+        f"ampscan: missing package {exc.name!r} in {py}\n"
+        "Do not use system python3. Use the amp-data env:\n"
+        "  source /home/sudheesh02/miniforge3/etc/profile.d/conda.sh\n"
+        "  conda activate amp-data\n"
+        "  ./scripts/install_ampscan_cli.sh\n"
+        "  ampscan predict -s GIGKFLHSAKKFGKAFVGEIMNS\n"
+        "or, without activating:\n"
+        "  /home/sudheesh02/miniforge3/envs/amp-data/bin/python scripts/ampscan predict FILE.fasta\n"
+    )
+    raise SystemExit(1) from exc
+
+PROG = "ampscan"
+HEADLINE = "0.9515"
+CHUNK = 256
+COMMANDS = {"predict", "scan", "version", "metrics"}
+
+
+def parse_fasta_text(text: str) -> list[tuple[str, str]]:
+    recs: list[tuple[str, str]] = []
+    hdr, buf = None, []
+
+    def flush() -> None:
+        if hdr is None:
+            return
+        parts = hdr.split()
+        rid = parts[0] if parts else f"seq_{len(recs) + 1}"
+        recs.append((rid, "".join(buf)))
+
+    raw = text or ""
+    if not raw.strip():
+        return []
+    if not raw.lstrip().startswith(">"):
+        seq = "".join(raw.split())
+        return [("seq1", seq)] if seq else []
+    for line in raw.splitlines():
+        line = line.rstrip("\n")
+        if line.lstrip().startswith(">"):
+            flush()
+            hdr, buf = line.lstrip()[1:], []
+        else:
+            buf.append(line.strip())
+    flush()
+    return recs
+
+
+def load_records(path: str | None, sequence: str | None) -> list[tuple[str, str]]:
+    if sequence:
+        return [("seq1", sequence)]
+    if not path or path == "-":
+        return parse_fasta_text(sys.stdin.read())
+    p = Path(path)
+    if not p.is_file():
+        raise SystemExit(f"{PROG}: no such file: {path}")
+    return parse_fasta_text(p.read_text(encoding="utf-8", errors="replace"))
+
+
+def cmd_version(_args: argparse.Namespace) -> int:
+    print(f"{PROG} {VERSION}  homology RF ROC-AUC {HEADLINE}  (locked, no retrain)")
+    return 0
+
+
+def cmd_metrics(_args: argparse.Namespace) -> int:
+    from locked_metrics import COHORT_2B, PLAIN_ENGLISH
+
+    print(f"headline\t{HEADLINE}\thomology-test RF ROC-AUC (quote this)")
+    print("do_not_quote\t0.9791\trandom-split RF (leakage control)")
+    print("do_not_quote\t0.9935\tlength-confounded Cohort 2")
+    rf = COHORT_2B["ampscan_rf"]
+    print(f"cohort_2b_rf_roc\t{rf['roc_auc']}\tlength-matched DBAASP; fragment negatives")
+    print(PLAIN_ENGLISH)
+    return 0
+
+
+def cmd_predict(args: argparse.Namespace) -> int:
+    recs = load_records(args.fasta, args.sequence)
+    if not recs:
+        raise SystemExit(f"{PROG} predict: no sequences")
+    art = get_artifacts(load_cnn=not args.no_cnn)
+    index = None if args.no_nearest else get_train_index()
+
+    out_rows: list[dict | None] = [None] * len(recs)
+    pending_pos: list[int] = []
+    pending_ids: list[str] = []
+    pending_seqs: list[str] = []
+
+    def flush_chunk() -> None:
+        if not pending_seqs:
+            return
+        p_rf = art.rf_calibrated_many(pending_seqs)
+        p_cnn = (
+            art.cnn_calibrated_many(pending_seqs)
+            if not args.no_cnn
+            else [None] * len(pending_seqs)
+        )
+        for pos, rid, seq, a, b in zip(pending_pos, pending_ids, pending_seqs, p_rf, p_cnn):
+            nt = index.nearest(seq) if index is not None else {}
+            out_rows[pos] = {
+                "id": rid,
+                "length": len(seq),
+                "valid": "true",
+                "p_amp_rf": f"{float(a):.6f}",
+                "label": "AMP" if float(a) >= 0.5 else "non-AMP",
+                "p_amp_cnn": "" if b is None else f"{float(b):.6f}",
+                "nearest_train_id": nt.get("train_id") or "",
+                "nearest_identity": "" if nt.get("identity") is None else f"{nt['identity']:.4f}",
+                "exact_match": "true" if nt.get("exact_match") else "false",
+                "errors": "",
+                "note": nt.get("note") or "",
+            }
+        pending_pos.clear()
+        pending_ids.clear()
+        pending_seqs.clear()
+
+    n_invalid = 0
+    for idx, (rid, raw) in enumerate(recs):
+        seq, errors = preprocess(raw)
+        if seq is None:
+            n_invalid += 1
+            mapped = strip_fasta(raw).upper().translate(MAP)
+            hint = " ".join(errors).replace(
+                "use POST /scan for windowed locked-RF scores (not a protein-level AMP call)",
+                f"use `{PROG} scan` (window scores, not a protein-level AMP call)",
+            )
+            out_rows[idx] = {
+                "id": rid,
+                "length": len(mapped),
+                "valid": "false",
+                "p_amp_rf": "",
+                "label": "",
+                "p_amp_cnn": "",
+                "nearest_train_id": "",
+                "nearest_identity": "",
+                "exact_match": "",
+                "errors": hint,
+                "note": "",
+            }
+            continue
+        pending_pos.append(idx)
+        pending_ids.append(rid)
+        pending_seqs.append(seq)
+        if len(pending_seqs) >= CHUNK:
+            flush_chunk()
+    flush_chunk()
+
+    fields = [
+        "id",
+        "length",
+        "valid",
+        "p_amp_rf",
+        "label",
+        "p_amp_cnn",
+        "nearest_train_id",
+        "nearest_identity",
+        "exact_match",
+        "errors",
+        "note",
+    ]
+    _write_tsv(args.output, fields, out_rows)
+    n_ok = sum(1 for r in out_rows if r["valid"] == "true")
+    print(
+        f"{PROG} predict n={len(out_rows)} valid={n_ok} invalid={n_invalid} "
+        f"P>=0.5 is a Cohort-1 cut, not an assay",
+        file=sys.stderr,
+    )
+    return 0 if n_ok else 1
+
+
+def cmd_scan(args: argparse.Namespace) -> int:
+    recs = load_records(args.fasta, args.sequence)
+    if not recs:
+        raise SystemExit(f"{PROG} scan: no sequences")
+    if not (5 <= args.window <= 100):
+        raise SystemExit(f"{PROG} scan: window must be 5–100 (RF input range)")
+    if args.step < 1:
+        raise SystemExit(f"{PROG} scan: step must be >= 1")
+
+    art = get_artifacts(load_cnn=False)
+    rows: list[dict] = []
+    skipped = 0
+    for rid, raw in recs:
+        s, errors = normalize_aa(raw, first_record=True)
+        if errors or len(s) < args.window:
+            skipped += 1
+            continue
+        result = scan_protein(s, args.window, args.step, art)
+        for w in result["windows"]:
+            rows.append(
+                {
+                    "protein_id": rid,
+                    "protein_len": result["sequence_length"],
+                    "start": w["start"],
+                    "end": w["end"],
+                    "window": args.window,
+                    "seq": w["seq"],
+                    "p_ampscan_rf": f"{w['p_amp']:.6f}",
+                    "note": SCAN_NOTE,
+                }
+            )
+        summ = result["summary"]
+        print(
+            f"{PROG} scan {rid} len={result['sequence_length']} windows={result['n_windows']} "
+            f"max_p={summ['max_p_amp']} @ {summ['max_start']}-{summ['max_end']} "
+            f"(not a protein-level AMP call)",
+            file=sys.stderr,
+        )
+
+    fields = [
+        "protein_id",
+        "protein_len",
+        "start",
+        "end",
+        "window",
+        "seq",
+        "p_ampscan_rf",
+        "note",
+    ]
+    _write_tsv(args.output, fields, rows)
+    print(
+        f"{PROG} scan wrote {len(rows)} windows proteins={len(recs)} skipped={skipped}",
+        file=sys.stderr,
+    )
+    return 0 if rows else 1
+
+
+def _write_tsv(path: str | None, fields: list[str], rows: list[dict]) -> None:
+    dest = sys.stdout if not path or path == "-" else open(path, "w", encoding="utf-8", newline="")
+    close = dest is not sys.stdout
+    try:
+        w = csv.DictWriter(dest, fieldnames=fields, delimiter="\t", lineterminator="\n")
+        w.writeheader()
+        for row in rows:
+            w.writerow(row)
+    finally:
+        if close:
+            dest.close()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog=PROG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            "Homology-aware AMP vs non-AMP scorer (locked Random Forest + Platt).\n"
+            f"Quote homology-test RF ROC-AUC {HEADLINE}. Not a killing assay."
+        ),
+        epilog=(
+            "examples:\n"
+            f"  {PROG} predict peptides.fasta -o scores.tsv\n"
+            f"  {PROG} predict -s GIGKFLHSAKKFGKAFVGEIMNS\n"
+            f"  {PROG} scan protein.fasta --window 25 --step 1 -o windows.tsv\n"
+            "\n"
+            "predict: each record must be 5–100 aa (training range).\n"
+            "scan:    sliding windows on longer chains; not a protein-level AMP call.\n"
+            "500 in the HTTP API is a batch cap (how many peptides), not 500 amino acids.\n"
+        ),
+    )
+    p.add_argument("--version", action="store_true", help="print version and exit")
+    sub = p.add_subparsers(dest="cmd")
+
+    pr = sub.add_parser("predict", help="score peptides (5–100 aa) from FASTA")
+    pr.add_argument("fasta", nargs="?", help="FASTA path, or - for stdin")
+    pr.add_argument("-s", "--sequence", help="single peptide (skip FASTA)")
+    pr.add_argument("-o", "--output", help="TSV path (default stdout)")
+    pr.add_argument("--no-cnn", action="store_true", help="RF only (faster)")
+    pr.add_argument("--no-nearest", action="store_true", help="skip nearest-train lookup")
+    pr.set_defaults(func=cmd_predict)
+
+    sc = sub.add_parser("scan", help="windowed RF on proteins; not a protein AMP call")
+    sc.add_argument("fasta", nargs="?", help="FASTA path, or - for stdin")
+    sc.add_argument("-s", "--sequence", help="single chain (skip FASTA)")
+    sc.add_argument("-o", "--output", help="TSV path (default stdout)")
+    sc.add_argument("-w", "--window", type=int, default=25, help="window length 5–100 (default 25)")
+    sc.add_argument("--step", type=int, default=1, help="slide step (default 1)")
+    sc.set_defaults(func=cmd_scan)
+
+    vr = sub.add_parser("version", help="print version")
+    vr.set_defaults(func=cmd_version)
+    mt = sub.add_parser("metrics", help="print locked headline numbers")
+    mt.set_defaults(func=cmd_metrics)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] not in COMMANDS and not argv[0].startswith("-"):
+        if Path(argv[0]).is_file() or argv[0] == "-":
+            argv = ["predict"] + argv
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if getattr(args, "version", False) and not args.cmd:
+        return cmd_version(args)
+    if not args.cmd:
+        parser.print_help()
+        return 0
+    if args.cmd in ("predict", "scan") and not args.fasta and not args.sequence:
+        try:
+            parser.parse_args([args.cmd, "-h"])
+        except SystemExit:
+            pass
+        return 2
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

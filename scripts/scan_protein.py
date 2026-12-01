@@ -9,44 +9,40 @@ import argparse
 import sys
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "services" / "predict_api"))
 
-from run_baseline import featurize_many  # noqa: E402
-from scoring import MAP, get_artifacts  # noqa: E402
+from scoring import SCAN_NOTE, get_artifacts, normalize_aa, scan_protein  # noqa: E402
 
 
-def parse_fasta(path: Path):
-    recs = []
-    hdr, buf = None, []
-    with path.open(encoding="utf-8", errors="replace") as f:
-        for line in f:
-            line = line.rstrip("\n")
-            if line.startswith(">"):
-                if hdr is not None:
-                    recs.append((hdr.split()[0], "".join(buf)))
-                hdr, buf = line[1:], []
-            else:
-                buf.append(line.strip())
-        if hdr is not None:
-            recs.append((hdr.split()[0], "".join(buf)))
+def parse_fasta(path: Path) -> list[tuple[str, str]]:
+    recs: list[tuple[str, str]] = []
+    hdr: str | None = None
+    buf: list[str] = []
+    text = path.read_text(encoding="utf-8", errors="replace")
+    if not text.strip():
+        return []
+    if not text.lstrip().startswith(">"):
+        seq = "".join(text.split())
+        return [("seq1", seq)] if seq else []
+    for line in text.splitlines():
+        line = line.rstrip("\n")
+        if line.lstrip().startswith(">"):
+            if hdr is not None:
+                parts = hdr.split()
+                recs.append((parts[0] if parts else f"seq_{len(recs) + 1}", "".join(buf)))
+            hdr, buf = line.lstrip()[1:], []
+        else:
+            buf.append(line.strip())
+    if hdr is not None:
+        parts = hdr.split()
+        recs.append((parts[0] if parts else f"seq_{len(recs) + 1}", "".join(buf)))
     return recs
 
 
-def windows(seq: str, w: int, step: int):
-    if len(seq) < w:
-        return []
-    out = []
-    for start in range(0, len(seq) - w + 1, step):
-        out.append((start + 1, start + w, seq[start : start + w]))  # 1-based
-    return out
-
-
-def main():
+def main() -> None:
     ap = argparse.ArgumentParser(
         description="Locked RF sliding window. Does NOT classify the full protein as AMP."
     )
@@ -60,38 +56,41 @@ def main():
     if args.step < 1:
         raise SystemExit("step must be >= 1")
 
-    art = get_artifacts()
+    art = get_artifacts(load_cnn=False)
     recs = parse_fasta(Path(args.fasta))
-    rows = []
+    if not recs:
+        raise SystemExit(f"scan_protein: no sequences found in {args.fasta}")
+    rows: list[dict] = []
     skipped = 0
+    invalid = 0
     for pid, raw in recs:
-        s = raw.replace(" ", "").upper().translate(MAP)
-        wins = windows(s, args.window, args.step)
-        if not wins:
+        s, errors = normalize_aa(raw, first_record=False)
+        if errors or not s:
+            invalid += 1
+            continue
+        if len(s) < args.window:
             skipped += 1
             continue
-        seqs = [w[2] for w in wins]
-        X = featurize_many(seqs)
-        p_raw = art.rf.predict_proba(X)[:, 1]
-        p_cal = 1.0 / (1.0 + np.exp(-np.clip(art.platt_a * p_raw + art.platt_b, -60, 60)))
-        for (start, end, sub), p in zip(wins, p_cal):
+        res = scan_protein(s, args.window, args.step, art)
+        for w in res["windows"]:
             rows.append(
                 {
                     "protein_id": pid,
                     "protein_len": len(s),
-                    "start": start,
-                    "end": end,
+                    "start": w["start"],
+                    "end": w["end"],
                     "window": args.window,
-                    "seq": sub,
-                    "p_ampscan_rf": float(p),
-                    "note": "window score; not a protein-level AMP call",
+                    "seq": w["seq"],
+                    "p_ampscan_rf": w["p_amp"],
+                    "note": SCAN_NOTE,
                 }
             )
+    cols = ["protein_id", "protein_len", "start", "end", "window", "seq", "p_ampscan_rf", "note"]
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame(rows).to_csv(out, index=False)
+    pd.DataFrame(rows, columns=cols).to_csv(out, index=False)
     print(
-        f"wrote {out} windows={len(rows)} proteins={len(recs)} skipped_short={skipped} "
+        f"wrote {out} windows={len(rows)} proteins={len(recs)} skipped_short={skipped} invalid={invalid} "
         f"(window={args.window} step={args.step})",
         flush=True,
     )

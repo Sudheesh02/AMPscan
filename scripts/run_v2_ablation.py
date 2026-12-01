@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Train & calibrate v2 length-debiased models (424-D RF + CUDA 1D-CNN) and run v1.1 vs v2 ablation."""
+"""Train & calibrate v2 debiased models (424-D logit-Platt RF + CUDA CNN1DMasked) and run unified ablation."""
 
 from __future__ import annotations
 
 import json
-import math
 import random
 import sys
 from pathlib import Path
@@ -16,13 +15,14 @@ import torch.nn as nn
 from scipy.optimize import minimize_scalar
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import accuracy_score, average_precision_score, f1_score, roc_auc_score
 from torch.utils.data import DataLoader, TensorDataset
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "services" / "predict_api"))
+sys.path.insert(0, str(ROOT / "scripts" / "benchmark"))
 
-from features import CNN1D, MAX_LEN, featurize_many  # noqa: E402
+from features import CNN1DMasked, MAX_LEN, featurize_many  # noqa: E402
+from metrics_engine import summarize  # noqa: E402
 from scoring import get_artifacts, sigmoid_np  # noqa: E402
 
 SEED = 42
@@ -39,23 +39,25 @@ def set_seed(seed: int = SEED) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
-def load_labeled_fasta(path: Path) -> tuple[list[str], np.ndarray]:
-    seqs, labels = [], []
+def load_labeled_fasta(path: Path) -> tuple[list[str], list[str], np.ndarray]:
+    hdrs, seqs, labels = [], [], []
     hdr, buf = None, []
     with path.open(encoding="utf-8", errors="replace") as f:
         for line in f:
             line = line.rstrip("\n")
             if line.startswith(">"):
                 if hdr is not None:
+                    hdrs.append(hdr)
                     seqs.append("".join(buf).strip().upper().translate(MAP))
                     labels.append(1 if "LABEL=1" in hdr else 0)
                 hdr, buf = line[1:], []
             else:
                 buf.append(line.strip())
         if hdr is not None:
+            hdrs.append(hdr)
             seqs.append("".join(buf).strip().upper().translate(MAP))
             labels.append(1 if "LABEL=1" in hdr else 0)
-    return seqs, np.asarray(labels, dtype=np.int64)
+    return hdrs, seqs, np.asarray(labels, dtype=np.int64)
 
 
 def encode_idx(seqs: list[str]) -> torch.Tensor:
@@ -68,27 +70,22 @@ def encode_idx(seqs: list[str]) -> torch.Tensor:
     return torch.from_numpy(arr)
 
 
-def compute_ece(y_true: np.ndarray, y_prob: np.ndarray, n_bins: int = 10) -> float:
-    bins = np.linspace(0.0, 1.0, n_bins + 1)
-    ece = 0.0
-    n = len(y_true)
-    for i in range(n_bins):
-        lo, hi = bins[i], bins[i + 1]
-        mask = (y_prob >= lo) & (y_prob <= hi if i == n_bins - 1 else y_prob < hi)
-        if mask.any():
-            ece += (mask.sum() / n) * abs(float(y_true[mask].mean()) - float(y_prob[mask].mean()))
-    return float(ece)
+def prob_to_logit(p: np.ndarray, eps: float = 1e-4) -> np.ndarray:
+    p_c = np.clip(p, eps, 1.0 - eps)
+    return np.log(p_c / (1.0 - p_c))
 
 
-def eval_metrics(y_true: np.ndarray, y_prob: np.ndarray) -> dict:
-    y_pred = (y_prob >= 0.5).astype(np.int64)
+def eval_unified(y_true: np.ndarray, y_prob: np.ndarray) -> dict:
+    m = summarize(y_true, y_prob, thresh=0.5)
     return {
-        "n": int(len(y_true)),
-        "roc_auc": round(float(roc_auc_score(y_true, y_prob)), 4),
-        "pr_auc": round(float(average_precision_score(y_true, y_prob)), 4),
-        "f1": round(float(f1_score(y_true, y_pred)), 4),
-        "accuracy": round(float(accuracy_score(y_true, y_pred)), 4),
-        "ece": round(compute_ece(y_true, y_prob), 4),
+        "n": m["n"],
+        "roc_auc": round(m["roc_auc"], 4),
+        "pr_auc": round(m["pr_auc"], 4),
+        "macro_f1": round(m["macro_f1"], 4),
+        "accuracy": round(m["accuracy"], 4),
+        "ece_15": round(m["ece_15"], 4),
+        "brier": round(m["brier"], 4),
+        "mcc": round(m["mcc"], 4),
     }
 
 
@@ -100,8 +97,8 @@ def train_cnn_v2(
     device: str,
     max_epochs: int = 35,
     patience: int = 7,
-) -> tuple[CNN1D, float]:
-    model = CNN1D(dropout=0.2).to(device)
+) -> tuple[CNN1DMasked, float]:
+    model = CNN1DMasked(dropout=0.2).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
     crit = nn.BCEWithLogitsLoss()
     ds_tr = TensorDataset(idx_tr, torch.from_numpy(y_tr.astype(np.float32)))
@@ -140,7 +137,6 @@ def train_cnn_v2(
     model.load_state_dict(best_state)
     model.to(device).eval()
 
-    # Temperature scaling on val logits
     with torch.no_grad():
         logits_va = []
         for i in range(0, len(idx_va), 256):
@@ -156,7 +152,7 @@ def train_cnn_v2(
 
 
 @torch.no_grad()
-def predict_cnn(model: CNN1D, idx: torch.Tensor, temp: float, device: str) -> np.ndarray:
+def predict_cnn(model: CNN1DMasked, idx: torch.Tensor, temp: float, device: str) -> np.ndarray:
     model.eval()
     logits = []
     for i in range(0, len(idx), 256):
@@ -170,23 +166,23 @@ def main() -> None:
     print(f"Training v2 models on device={device}", flush=True)
 
     s_v2 = ROOT / "data" / "splits_v2"
-    tr_seqs, y_tr = load_labeled_fasta(s_v2 / "train.fasta")
-    va_seqs, y_va = load_labeled_fasta(s_v2 / "val.fasta")
+    _, tr_seqs, y_tr = load_labeled_fasta(s_v2 / "train.fasta")
+    _, va_seqs, y_va = load_labeled_fasta(s_v2 / "val.fasta")
 
-    # 1. Train v2 RF (424-D no-length + hydrophobic_moment_v2)
+    # 1. Train v2 RF (424-D no-length + hydrophobic_moment_v2) + logit-space Platt calibration
     X_tr = featurize_many(tr_seqs, include_length=False, v2_hmoment=True)
     X_va = featurize_many(va_seqs, include_length=False, v2_hmoment=True)
     rf_v2 = RandomForestClassifier(n_estimators=200, random_state=SEED, n_jobs=-1)
     rf_v2.fit(X_tr, y_tr)
     rf_v2.n_jobs = 1
 
-    p_va_raw = rf_v2.predict_proba(X_va)[:, 1].reshape(-1, 1)
+    z_va_rf = prob_to_logit(rf_v2.predict_proba(X_va)[:, 1]).reshape(-1, 1)
     platt = LogisticRegression(C=1e6, solver="lbfgs")
-    platt.fit(p_va_raw, y_va)
+    platt.fit(z_va_rf, y_va)
     platt_a = float(platt.coef_[0, 0])
     platt_b = float(platt.intercept_[0])
 
-    # 2. Train v2 1D-CNN
+    # 2. Train v2 CNN1DMasked
     idx_tr = encode_idx(tr_seqs)
     idx_va = encode_idx(va_seqs)
     cnn_v2, temp_v2 = train_cnn_v2(idx_tr, y_tr, idx_va, y_va, device=device)
@@ -195,52 +191,64 @@ def main() -> None:
     out_models.mkdir(parents=True, exist_ok=True)
     joblib.dump(rf_v2, out_models / "rf_v2.joblib")
     (out_models / "rf_v2_platt.json").write_text(
-        json.dumps({"a": platt_a, "b": platt_b, "n_features": 424}, indent=2),
+        json.dumps({"method": "platt_on_logit", "a": platt_a, "b": platt_b, "n_features": 424}, indent=2),
         encoding="utf-8",
     )
-    torch.save({"dropout": 0.2, "state_dict": cnn_v2.state_dict()}, out_models / "cnn1d_v2.pt")
+    torch.save({"dropout": 0.2, "masked": True, "state_dict": cnn_v2.state_dict()}, out_models / "cnn1d_v2.pt")
     (out_models / "cnn1d_v2_temp.json").write_text(json.dumps({"T": temp_v2}, indent=2), encoding="utf-8")
 
-    # 3. Evaluate v1.1 vs v2 on 3 test sets
+    # 3. Unified evaluation using metrics_engine (macro_f1, ece_15, mcc, brier)
     art_v1 = get_artifacts()
-    eval_sets = {
-        "v1_homology_test": ROOT / "data" / "splits" / "test.fasta",
-        "v2_length_matched_test": ROOT / "data" / "splits_v2" / "test.fasta",
-        "cohort_2b_fair_ood": ROOT / "data" / "splits" / "dbaasp_ood" / "cohort2b_fair.fasta",
-    }
 
-    results: dict = {}
-    for name, path in eval_sets.items():
-        seqs, y = load_labeled_fasta(path)
+    def score_all(seqs: list[str], y: np.ndarray) -> dict:
         p_v1_rf = art_v1.rf_calibrated_many(seqs)
         p_v1_cnn = art_v1.cnn_calibrated_many(seqs)
-
         X_v2 = featurize_many(seqs, include_length=False, v2_hmoment=True)
-        p_v2_rf = sigmoid_np(platt_a * rf_v2.predict_proba(X_v2)[:, 1] + platt_b)
+        z_v2_rf = prob_to_logit(rf_v2.predict_proba(X_v2)[:, 1])
+        p_v2_rf = sigmoid_np(platt_a * z_v2_rf + platt_b)
         p_v2_cnn = predict_cnn(cnn_v2, encode_idx(seqs), temp_v2, device=device)
-
-        results[name] = {
-            "v1.1_rf_425d": eval_metrics(y, p_v1_rf),
-            "v2_rf_424d_debiased": eval_metrics(y, p_v2_rf),
-            "v1.1_cnn": eval_metrics(y, p_v1_cnn),
-            "v2_cnn_debiased": eval_metrics(y, p_v2_cnn),
+        return {
+            "v1.1_rf_425d": eval_unified(y, p_v1_rf),
+            "v2_rf_424d_debiased": eval_unified(y, p_v2_rf),
+            "v1.1_cnn": eval_unified(y, p_v1_cnn),
+            "v2_cnn_masked": eval_unified(y, p_v2_cnn),
         }
+
+    results: dict = {}
+    for name, path in (
+        ("v1_homology_test", ROOT / "data" / "splits" / "test.fasta"),
+        ("v2_strict_length_matched_test", ROOT / "data" / "splits_v2" / "test.fasta"),
+        ("cohort_2b_fair_ood", ROOT / "data" / "splits" / "dbaasp_ood" / "cohort2b_fair.fasta"),
+    ):
+        hdrs, seqs, y = load_labeled_fasta(path)
+        results[name] = score_all(seqs, y)
+        if name == "cohort_2b_fair_ood":
+            # Stratify Cohort 2b positives by DAA=0 (L-AA) vs DAA=1 (D-AA) against all Cohort 2b negatives
+            neg_idx = [i for i, yi in enumerate(y) if yi == 0]
+            for tag in ("DAA=0", "DAA=1"):
+                pos_idx = [i for i, (h, yi) in enumerate(zip(hdrs, y)) if yi == 1 and tag in h]
+                sub_idx = pos_idx + neg_idx
+                sub_seqs = [seqs[i] for i in sub_idx]
+                sub_y = y[sub_idx]
+                results[f"cohort_2b_{tag.replace('=', '')}"] = score_all(sub_seqs, sub_y)
 
     rep_dir = ROOT / "reports" / "v2_ablation"
     rep_dir.mkdir(parents=True, exist_ok=True)
     (rep_dir / "metrics.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
 
     lines = [
-        "# AMPscan v1.1 vs v2 (Length-Debiased) Ablation Report\n",
-        "- **v1.1**: Trained on `data/splits/train.fasta` (14,904 seqs; pos median 20 aa vs neg median 61 aa; 425-D with raw `length`).",
-        "- **v2**: Trained on `data/splits_v2/train.fasta` (7,720 seqs; 5-aa bin length-matched, pos/neg median 32 aa; 424-D without raw `length` + fixed `hydrophobic_moment_v2`).\n",
-        "| Benchmark | Model | N | ROC-AUC | PR-AUC | F1 | Accuracy | ECE |",
-        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "# AMPscan v1.1 vs v2 (Strict MMseqs2 + Masked CNN + Logit-Platt) Ablation Report\n",
+        "- **v1.1**: Trained on `data/splits/train.fasta` (14,904 seqs; pos median 20 aa vs neg median 61 aa; 425-D with raw `length`; unmasked `CNN1D`).",
+        "- **v2**: Trained on `data/splits_v2/train.fasta` (4,990 seqs; strict MMseqs2 `--cov-mode 1 & 2` isolated, mixed-cluster quarantined, 5-aa bin length-matched; 424-D without `length` + `hydrophobic_moment_v2` + logit-space Platt + `CNN1DMasked`).",
+        "- **Metrics**: Computed uniformly via `scripts/benchmark/metrics_engine.py` (`macro_f1`, `ece_15`, `mcc`, `brier`) to match `locked_metrics.py`.\n",
+        "| Benchmark | Model | N | ROC-AUC | PR-AUC | Macro-F1 | Accuracy | ECE-15 | MCC |",
+        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for bname, models in results.items():
         for mname, m in models.items():
             lines.append(
-                f"| `{bname}` | `{mname}` | {m['n']} | {m['roc_auc']:.4f} | {m['pr_auc']:.4f} | {m['f1']:.4f} | {m['accuracy']:.4f} | {m['ece']:.4f} |"
+                f"| `{bname}` | `{mname}` | {m['n']} | {m['roc_auc']:.4f} | {m['pr_auc']:.4f} | "
+                f"{m['macro_f1']:.4f} | {m['accuracy']:.4f} | {m['ece_15']:.4f} | {m['mcc']:.4f} |"
             )
     (rep_dir / "SUMMARY.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines))
